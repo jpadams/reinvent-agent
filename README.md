@@ -74,6 +74,14 @@ fly secrets set OPENAI_API_KEY="$OPENAI_API_KEY"
 fly deploy --ha=false                     # build the image on Fly and start one machine
 ```
 
+**What `fly.toml` sets.** TOML can't be annotated here without Fly rewriting it, so the reasons are listed in this section:
+- **One machine, always running** (`min_machines_running = 1`, `auto_stop_machines = 'off'`). Visitor sessions live in that machine's memory, so a second machine would give visitors different agendas, and an automatic stop would lose them. It also avoids a cold start at the booth. Deploy with `--ha=false` so Fly doesn't add a second machine.
+- **No automatic start** (`auto_start_machines = false`). A machine you stopped stays stopped until you start it.
+- **`/healthz` check** every 15 s, with a 30 s grace period for the graph and agent stack to load. Fly stops sending traffic to a machine whose check fails.
+- **Region `lax`**, the closest to Las Vegas, and a `shared-cpu-1x` machine with 1 GB of memory. The graph file is 41 MB and the Python and Strands stack needs the rest.
+- **`force_https`**, because the session cookie is marked Secure when the proxy says the request was HTTPS.
+- **The port** is 8080 to match the Dockerfile, which sets `HOST=0.0.0.0`, `PORT=8080` and `TRUST_PROXY=1`.
+
 **Secrets.** The app exits at startup without `OPENAI_API_KEY`, so set it before the first deploy. Check it isn't empty first (`echo ${#OPENAI_API_KEY}` prints its length). Without `--stage` the secret is applied at once; with `--stage` it waits for the next `fly deploy`. `fly secrets list` shows each secret as Staged or Deployed. Setting a secret restarts the machine, which ends every visitor's session. Other values (`OPENAI_MODEL`, the limits above) can go in an `[env]` table in `fly.toml`, as strings.
 
 **Change and redeploy.** After a code change, run `fly deploy --ha=false`.
