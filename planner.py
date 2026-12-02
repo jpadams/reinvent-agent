@@ -10,13 +10,16 @@ Needs OPENAI_API_KEY.
   uv run planner.py          # serve the planner at http://localhost:8026
 """
 
+import contextvars
 import itertools
 import json
 import os
 import re
+import secrets
 import sys
 import threading
 import time
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -37,16 +40,94 @@ if __name__ == "__main__" and sys.argv[1:] == ["build"]:
 from strands import Agent, tool  # noqa: E402
 from strands.models.openai import OpenAIModel  # noqa: E402
 
-# --- Shared state: what the page shows ---------------------------------------------------------
+# --- Sessions: one agent and one agenda per visitor ---------------------------------------------
+# Each visitor gets a Session, found by a cookie. The tools below still say `state`, `lock` and
+# `event`: those resolve to the session of the request being served, which a ContextVar carries
+# through the agent's worker threads. Outside a request (the tests, the build) they use a default session.
 
-lock = threading.RLock()
-state = {"messages": [], "events": [], "agenda": None, "previous": None, "busy": False, "version": 0}
+SESSION_TTL = int(os.environ.get("SESSION_TTL", 2 * 3600))  # Seconds idle before a visitor's session is dropped.
+MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", 200))
+
+
+class Session:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.state = {"messages": [], "events": [], "agenda": None, "previous": None, "busy": False, "version": 0}
+        self.agent = None
+        self.used = time.time()
+
+
+current: contextvars.ContextVar = contextvars.ContextVar("session", default=None)
+_default = Session()
+_sessions: dict[str, Session] = {}
+_sessions_lock = threading.Lock()
+
+
+def active() -> Session:
+    return current.get() or _default
+
+
+class _Scoped:
+    """Stands in for the current session's `state` dict or `lock`."""
+
+    def __init__(self, attr):
+        self._attr = attr
+
+    def _target(self):
+        return getattr(active(), self._attr)
+
+    def __getattr__(self, name):
+        return getattr(self._target(), name)
+
+    def __getitem__(self, key):
+        return self._target()[key]
+
+    def __setitem__(self, key, value):
+        self._target()[key] = value
+
+    def __contains__(self, key):
+        return key in self._target()
+
+    def __iter__(self):
+        return iter(self._target())
+
+    def __enter__(self):
+        return self._target().__enter__()
+
+    def __exit__(self, *exc):
+        return self._target().__exit__(*exc)
+
+
+state = _Scoped("state")
+lock = _Scoped("lock")
 
 
 def event(kind: str, **data):
     with lock:
         state["events"].append({"kind": kind, "at": time.time(), **data})
         state["version"] += 1
+
+
+def session_for(sid: str | None) -> tuple[str, Session]:
+    """The visitor's session by cookie value, a new one for an unknown or missing id. Drops idle sessions,
+    and the least recently used ones past MAX_SESSIONS."""
+    now = time.time()
+    with _sessions_lock:
+        for key in [k for k, s in _sessions.items() if now - s.used > SESSION_TTL and not s.state["busy"]]:
+            del _sessions[key]
+        session = _sessions.get(sid or "")
+        if session is None:
+            while len(_sessions) >= MAX_SESSIONS:
+                del _sessions[min(_sessions, key=lambda k: _sessions[k].used)]
+            sid, session = secrets.token_urlsafe(24), Session()
+            _sessions[sid] = session
+            token = current.set(session)
+            try:
+                reset()
+            finally:
+                current.reset(token)
+        session.used = now
+        return sid, session
 
 
 def on_query(cypher, params, rows, seconds):
@@ -620,13 +701,10 @@ To put an event like it on the agenda, give it its own slot (kind "") with its c
 and don't also put its time in blocked: blocked is only for things that aren't sessions."""
 
 model = OpenAIModel(model_id=os.environ.get("OPENAI_MODEL", "gpt-5.4-mini"))
-agent = None
-
-
 def reset():
-    global agent
-    agent = Agent(model=model, tools=[find_sessions, venues_by_distance, other_times, related_sessions, plan_agenda, explain_pick],
-                  system_prompt=SYSTEM_PROMPT, callback_handler=None)
+    """Start the current session over: a new agent with no memory, and an empty page."""
+    active().agent = Agent(model=model, tools=[find_sessions, venues_by_distance, other_times, related_sessions, plan_agenda, explain_pick],
+                           system_prompt=SYSTEM_PROMPT, callback_handler=None)
     with lock:
         state.update(messages=[], events=[], agenda=None, previous=None, busy=False)
         state["version"] += 1
@@ -642,6 +720,7 @@ def chat(text: str) -> str:
     try:
         with lock:
             seen = len(state["events"])
+        agent = active().agent
         reply = str(agent(text)).strip()
         with lock:
             calls = [e for e in state["events"][seen:] if e["kind"] == "tool"]
@@ -713,19 +792,76 @@ def venues() -> dict:
 WEB = Path(__file__).with_name("web")
 
 
+# What a public deployment spends: each chat message is several OpenAI calls on this server's key.
+CHAT_LIMIT = int(os.environ.get("CHAT_LIMIT", 30))          # Messages per IP per CHAT_WINDOW seconds (0 = no limit).
+CHAT_WINDOW = int(os.environ.get("CHAT_WINDOW", 600))
+CHAT_DAILY_CAP = int(os.environ.get("CHAT_DAILY_CAP", 3000))  # Messages per day over all visitors (0 = no cap).
+MAX_MESSAGE = 1000       # Characters in one chat message.
+TRUST_PROXY = bool(os.environ.get("TRUST_PROXY"))  # Behind a proxy that appends the client to X-Forwarded-For.
+
+_hits: dict[str, list[float]] = {}
+_day = {"date": "", "count": 0}
+_hits_lock = threading.Lock()
+
+
+def allow_chat(ip: str) -> str | None:
+    """None if this visitor may send a message now, else the reason they can't."""
+    now = time.time()
+    with _hits_lock:
+        today = time.strftime("%Y-%m-%d", time.gmtime(now))
+        if _day["date"] != today:
+            _day.update(date=today, count=0)
+        if CHAT_DAILY_CAP and _day["count"] >= CHAT_DAILY_CAP:
+            return "The planner has reached its limit for today. Please try again tomorrow."
+        recent = [t for t in _hits.get(ip, []) if now - t < CHAT_WINDOW]
+        if CHAT_LIMIT and len(recent) >= CHAT_LIMIT:
+            _hits[ip] = recent
+            return "You're sending messages too quickly. Please wait a few minutes."
+        _hits[ip] = recent + [now]
+        _day["count"] += 1
+        for key in [k for k, v in _hits.items() if not v or now - v[-1] > CHAT_WINDOW]:
+            del _hits[key]
+    return None
+
+
+COOKIE = "planner_sid"
+
+
 class Handler(BaseHTTPRequestHandler):
+    def client_ip(self) -> str:
+        forwarded = self.headers.get("X-Forwarded-For", "")
+        if TRUST_PROXY and forwarded:
+            return forwarded.split(",")[-1].strip()  # The proxy appended the real client; earlier entries are the caller's.
+        return self.client_address[0]
+
+    def start_session(self):
+        """Find this visitor's session from the cookie and make it the current one for this request."""
+        jar = SimpleCookie(self.headers.get("Cookie", ""))
+        sid, session = session_for(jar[COOKIE].value if COOKIE in jar else None)
+        current.set(session)
+        self.new_sid = sid if COOKIE not in jar or jar[COOKIE].value != sid else None
+
     def send(self, body, status=200, content_type="application/json"):
         data = body if isinstance(body, bytes) else json.dumps(body, default=str, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "same-origin")
+        if getattr(self, "new_sid", None):
+            secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+            self.send_header("Set-Cookie", f"{COOKIE}={self.new_sid}; Path=/; HttpOnly; SameSite=Lax; "
+                                           f"Max-Age={SESSION_TTL}{secure}")
         self.end_headers()
         self.wfile.write(data)
 
     def do_GET(self):
         url = urlparse(self.path)
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        if url.path == "/healthz":
+            return self.send({"ok": True, "sessions": len(_sessions)})
+        self.start_session()
         if url.path == "/":
             self.send((WEB / "index.html").read_bytes(), content_type="text/html; charset=utf-8")
         elif url.path == "/api/state":
@@ -743,11 +879,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send({"error": "not found"}, 404)
 
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        self.start_session()
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 10_000:
+            return self.send({"error": "too large"}, 413)
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            return self.send({"error": "bad request"}, 400)
         if self.path == "/api/chat":
-            self.send({"reply": chat(body.get("text", "").strip())})
+            text = str(body.get("text", "")).strip()[:MAX_MESSAGE]
+            refused = allow_chat(self.client_ip()) if text else None
+            self.send({"reply": refused or chat(text)}, 429 if refused else 200)
         elif self.path == "/api/reset":
-            reset()
+            reset()  # Only this visitor's session: the others keep their agendas.
             self.send({"ok": True})
         else:
             self.send({"error": "not found"}, 404)
@@ -758,8 +903,11 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8026))
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"re:Invent planner on http://localhost:{port}  (Ctrl-C to stop)")
+    # Local runs listen on this machine only. A container sets HOST=0.0.0.0 (the Dockerfile does).
+    host = os.environ.get("HOST", "127.0.0.1")
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    print(f"re:Invent planner on http://{'localhost' if host == '127.0.0.1' else host}:{port}  (Ctrl-C to stop)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

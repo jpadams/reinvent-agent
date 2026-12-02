@@ -1,0 +1,9 @@
+__pycache__/
+.ruff_cache/
+screenshots/
+*.auth-token
+.git/
+.reinvent-2026/
+docs/
+test_*.py
+browser_check.py

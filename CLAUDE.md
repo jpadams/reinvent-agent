@@ -9,7 +9,7 @@ Read `README.md` first for what the demo does, how to run it, and the graph mode
 
 ## Where things stand
 
-- **Branch:** commit straight to `main` (Jeremy's call, 23 Nov). The `planner-demo` and `planner-include-drop` branches are merged.
+- **Branch:** commit straight to `main` (Jeremy's call, 23 Nov). The `planner-demo` and `planner-include-drop` branches are merged. The web deployment work is on the `deploy` branch (Jeremy asked for one).
 - **Commits:** sign them off with `git commit -s`, and commit only when Jeremy asks.
 - **Running:** the planner runs locally (`uv run planner.py`, http://localhost:8026). After a change to `planner.py` or `reinvent_graph.py`, restart it; the page itself (`web/index.html`) is re-read on every request.
 - **The graph file:** `reinvent-2026.rl` is committed and must be committed with any change to the build, the schema, `booth-theater.csv`, or `neo4j-events.json`. Rebuild with `uv run planner.py build` (needs `OPENAI_API_KEY`; 10–30 s).
@@ -54,6 +54,8 @@ Read `README.md` first for what the demo does, how to run it, and the graph mode
 5. Run `uvx ruff check --select F,E9 *.py` before committing.
 
 When a test fails intermittently, log the tool arguments; `ToolCall` events carry them, and `planner.state["events"]` holds them. Then replay that exact `plan_agenda` call against `options_for` and `solve` directly. That's how the `exclude` misuse was found.
+
+- **Per-visitor sessions (`deploy` branch).** `state`, `lock`, and `event` in `planner.py` are proxies that resolve to the current `Session` through a `ContextVar`, so the tools didn't change. Strands copies the context into its worker threads (`run_async`, `asyncio.to_thread`). Outside a request, as in the tests, they use a default session. The rate limits and `/healthz` are in `Handler`; the README's "Deploy it on the web" lists the settings.
 
 ## Open items and ideas
 

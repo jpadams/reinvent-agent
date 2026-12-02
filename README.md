@@ -52,6 +52,29 @@ uv run browser_check.py      # with the planner running: screenshots of the demo
 
 `reinvent-2026.rl` is committed, so you only need the build to pick up catalog changes or edits to the Neo4j files. Set `OPENAI_MODEL` to use a different chat model (default `gpt-5.4-mini`). Click **New visitor** to start over between visitors.
 
+## Deploy it on the web
+
+The planner keeps one agent and one agenda **per visitor**: a cookie (`planner_sid`, HttpOnly) picks the session, and **New visitor** resets only that visitor's. Idle sessions expire after `SESSION_TTL` seconds (default 2 h), and at most `MAX_SESSIONS` (200) are kept. Sessions live in memory, so run **one instance**, and a restart clears them. The graph file is opened read-only, and every instance can share it.
+
+```sh
+docker build -t reinvent-planner .
+docker run -p 8080:8080 -e OPENAI_API_KEY=sk-... reinvent-planner     # http://localhost:8080
+```
+
+On Fly.io, Render, Railway, or App Runner, deploy the `Dockerfile`, set `OPENAI_API_KEY` as a secret, and send health checks to `/healthz`. The image listens on `0.0.0.0:8080` and trusts the platform proxy's `X-Forwarded-For` (`TRUST_PROXY=1`). Your platform supplies HTTPS. Don't scale past one instance.
+
+Every chat message spends your OpenAI key, so the server limits it. These are environment variables:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `CHAT_LIMIT` / `CHAT_WINDOW` | 30 / 600 | Messages per IP per window, in seconds (0 turns the limit off) |
+| `CHAT_DAILY_CAP` | 3000 | Messages per day over all visitors (0 turns the cap off) |
+| `SESSION_TTL`, `MAX_SESSIONS` | 7200, 200 | Visitor sessions kept |
+| `HOST`, `PORT` | 127.0.0.1, 8026 | Where it listens (the Dockerfile sets `0.0.0.0` and `8080`) |
+| `TRUST_PROXY` | off | Read the client IP from `X-Forwarded-For`. Set it only behind a proxy, otherwise visitors can fake their IP. |
+
+Also set a spend limit on the OpenAI key itself. The planner has no login, so anyone with the URL can use it, within the limits above.
+
 ## The booth demo (90 seconds)
 
 1. Click **Demo: plan my Tuesday afternoon**. The request is *"I'm building a production GenAI agent. I know RAG, but I want to learn tool permissions and evaluation. I only have Tuesday afternoon. Give me one hands-on session and one architecture talk."* It typically plans:
