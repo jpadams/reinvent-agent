@@ -63,6 +63,34 @@ docker run -p 8080:8080 -e OPENAI_API_KEY=sk-... reinvent-planner     # http://l
 
 On Fly.io, Render, Railway, or App Runner, deploy the `Dockerfile`, set `OPENAI_API_KEY` as a secret, and send health checks to `/healthz`. The image listens on `0.0.0.0:8080` and trusts the platform proxy's `X-Forwarded-For` (`TRUST_PROXY=1`). Your platform supplies HTTPS. Don't scale past one instance.
 
+### Running it on Fly.io
+
+`fly.toml` describes one always-on machine in `lax`. You need [flyctl](https://fly.io/docs/flyctl/install/) and a Fly account.
+
+```sh
+fly auth login
+fly launch --no-deploy --copy-config      # once: creates the app and keeps fly.toml (pick another name if "reinvent-planner" is taken)
+fly secrets set OPENAI_API_KEY="$OPENAI_API_KEY"
+fly deploy --ha=false                     # build the image on Fly and start one machine
+```
+
+**Secrets.** The app exits at startup without `OPENAI_API_KEY`, so set it before the first deploy. Check it isn't empty first (`echo ${#OPENAI_API_KEY}` prints its length). Without `--stage` the secret is applied at once; with `--stage` it waits for the next `fly deploy`. `fly secrets list` shows each secret as Staged or Deployed. Setting a secret restarts the machine, which ends every visitor's session. Other values (`OPENAI_MODEL`, the limits above) can go in an `[env]` table in `fly.toml`, as strings.
+
+**Change and redeploy.** After a code change, run `fly deploy --ha=false`.
+
+**Check it.** `fly status` shows the machine and its health check, `fly logs --no-tail` the recent output, and `curl https://<app>.fly.dev/healthz` should return `{"ok": true, ...}`. The log line `re:Invent planner on http://0.0.0.0:8080` means it started.
+
+**Stop and start.** A stopped machine costs almost nothing (you pay for the stored image, not CPU or RAM), and the app, secrets, and URL stay. The URL returns 503 until you start it, because `fly.toml` turns off automatic starting. Stopping also ends every visitor's session.
+
+```sh
+fly machine list                    # IDs and states
+fly machine stop <machine-id>       # pause
+fly machine start <machine-id>      # resume, in seconds
+fly apps destroy reinvent-planner   # delete the app for good
+```
+
+**If you get a 503.** The machine is stopped or crashing. The common cause is a missing or empty `OPENAI_API_KEY` (the log says so): it restarts 10 times, then Fly stops it. Fix the secret, then run `fly machine start <machine-id>`.
+
 Every chat message spends your OpenAI key, so the server limits it. These are environment variables:
 
 | Variable | Default | What it does |
